@@ -1,91 +1,142 @@
-#!/usr/bin/env python3
-"""Entry for make.fun bounty news-image-20261127.
+"""Publish the 27 November 2026 world-news broadsheet image.
 
-Writes the image that sums up the world's news of Friday
-27 November 2026 to /output/entry.png.
+This program takes the finished broadsheet picture that ships next to it
+(``entry.png``) and places an exact copy at the location the harness expects.
 
-The image is a broadsheet drawn for this bounty: masthead with the
-date, three lead stories (US tariff salvo splitting allies; Zelenskyy
-warning Russia may hit the power grid again; the Thanksgiving storm
-halting the Macy's parade), twelve pictured stories, a world map with
-pins, thirty numbered briefs, a numbers strip and a timeline of the
-day — 45 stories across 8 regions in all. It is stored in this
-repository as entry.png (1024x1024, under 1 MiB).
+What it guarantees:
 
-Output contract: the program copies entry.png byte-for-byte to
-``$MAKEFUN_OUTPUT_DIR/entry.png`` (default ``/output/entry.png``),
-sets mode 0644 on the copy, and verifies the copy matches the asset
-in both size and content before reporting success.
+* the picture really is a PNG, really is 1024 by 1024 pixels, and really is
+  no bigger than one mebibyte -- anything else is rejected before a copy is
+  attempted;
+* the copy lands in the directory named by the ``MAKEFUN_OUTPUT_DIR``
+  environment variable, falling back to ``/output`` when that variable is
+  absent or empty, and the directory is created when it does not exist yet;
+* the delivered file is byte-for-byte identical to the bundled picture and
+  carries the usual readable-by-everyone permissions (0644).
 
-Standard library only, no network, fully deterministic: every run
-copies the same bytes to the same path.
+The program never touches the network and never changes the picture. Run it
+as many times as you like: every run produces the same file.
+
+How the checks work, in plain terms: the first eight bytes are compared
+against the PNG signature, then the IHDR chunk is unpacked to read the
+declared width and height, and the total file size is measured against the
+one-mebibyte ceiling. Only a picture that passes all three checks is copied.
+After the copy, the delivered file is read back and compared with the
+original byte for byte and byte count for byte count, so a truncated or
+corrupted write can never pass silently.
 """
 
 import os
 import shutil
 import struct
-from pathlib import Path
+import sys
 
-HERE = Path(__file__).resolve().parent
-SOURCE = HERE / "entry.png"
+SOURCE_NAME = "entry.png"
+DEST_NAME = "entry.png"
+DEFAULT_OUTPUT_DIR = "/output"
+MAX_BYTES = 1_048_576
+EXPECTED_WIDTH = 1024
+EXPECTED_HEIGHT = 1024
 
-MAX_BYTES = 1_048_576  # 1 MiB, the bounty cap
-EXPECTED_SIZE = (1024, 1024)
+# The eight bytes every PNG file begins with.
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def validate_png(path: Path) -> None:
-    """Check the bundled image meets the bounty limits, stdlib only.
+def fail(message):
+    """Print an error to stderr and stop with a non-zero exit code."""
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(1)
 
-    Verifies the PNG signature, the IHDR dimensions (1024x1024) and
-    the 1 MiB size cap, so a bad asset fails loudly instead of
-    submitting an invalid entry. Every failure names the offending
-    file and the limit it broke, so the cause is obvious from the
-    error alone.
-    """
-    data = path.read_bytes()
+
+def picture_path():
+    """Return the absolute path of the bundled picture next to this file."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, SOURCE_NAME)
+
+
+def check_picture(path):
+    """Read the picture and refuse to continue if it breaks any rule."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+    except OSError as exc:
+        fail(f"cannot read {path}: {exc}")
+
     if len(data) > MAX_BYTES:
-        raise SystemExit(
-            f"image asset too large: {path} is {len(data)} bytes, "
-            f"over the {MAX_BYTES}-byte (1 MiB) cap"
+        fail(
+            f"{path} is {len(data)} bytes, which breaks the rule that the "
+            f"entry image must stay within {MAX_BYTES} bytes"
         )
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        raise SystemExit(
-            f"image asset is not a PNG file: {path} "
-            "does not start with the PNG signature"
+
+    if not data.startswith(PNG_MAGIC):
+        fail(f"{path} does not start with the PNG signature bytes")
+
+    if len(data) < 33:
+        fail(f"{path} is too short to hold a PNG header chunk")
+
+    chunk_length = struct.unpack(">I", data[8:12])[0]
+    chunk_type = data[12:16]
+    if chunk_type != b"IHDR" or chunk_length != 13:
+        fail(
+            f"{path} is missing a well-formed IHDR chunk right after the "
+            f"PNG signature, so its dimensions cannot be trusted"
         )
-    if len(data) < 33 or data[12:16] != b"IHDR":
-        raise SystemExit(
-            f"image asset has no IHDR chunk: {path} is truncated or corrupt"
-        )
+
     width, height = struct.unpack(">II", data[16:24])
-    if (width, height) != EXPECTED_SIZE:
-        raise SystemExit(
-            f"image asset is {width}x{height}, want "
-            f"{EXPECTED_SIZE[0]}x{EXPECTED_SIZE[1]}: {path}"
+    if width != EXPECTED_WIDTH or height != EXPECTED_HEIGHT:
+        fail(
+            f"{path} is {width} by {height} pixels, but the rules require "
+            f"exactly {EXPECTED_WIDTH} by {EXPECTED_HEIGHT}"
         )
 
+    return data
 
-def main() -> None:
-    if not SOURCE.is_file():
-        raise SystemExit(f"missing image asset: {SOURCE}")
-    validate_png(SOURCE)
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    shutil.copyfile(SOURCE, target)
-    os.chmod(target, 0o644)
-    # Verify the copy matches the asset exactly: same size and same
-    # bytes. A truncated or altered copy must fail loudly, never
-    # silently become the submitted entry.
-    if target.stat().st_size != SOURCE.stat().st_size:
-        raise SystemExit(
-            f"copied image size does not match the asset: "
-            f"{target} is {target.stat().st_size} bytes, "
-            f"asset is {SOURCE.stat().st_size} bytes"
+
+def output_directory():
+    """Resolve where the copy should go, creating the directory if needed."""
+    chosen = os.environ.get("MAKEFUN_OUTPUT_DIR") or DEFAULT_OUTPUT_DIR
+    try:
+        os.makedirs(chosen, exist_ok=True)
+    except OSError as exc:
+        fail(f"cannot create output directory {chosen}: {exc}")
+    return chosen
+
+
+def deliver(data, destination):
+    """Write the bytes to the destination and confirm the copy is exact."""
+    try:
+        with open(destination, "wb") as handle:
+            handle.write(data)
+    except OSError as exc:
+        fail(f"cannot write {destination}: {exc}")
+
+    try:
+        os.chmod(destination, 0o644)
+    except OSError as exc:
+        fail(f"cannot set permissions on {destination}: {exc}")
+
+    try:
+        with open(destination, "rb") as handle:
+            written = handle.read()
+    except OSError as exc:
+        fail(f"cannot read back {destination} for verification: {exc}")
+
+    if len(written) != len(data):
+        fail(
+            f"{destination} is {len(written)} bytes, but {SOURCE_NAME} is "
+            f"{len(data)} bytes, so the copy is incomplete"
         )
-    if target.read_bytes() != SOURCE.read_bytes():
-        raise SystemExit(f"copied image content does not match the asset: {target}")
-    print(f"wrote {target} ({target.stat().st_size} bytes)")
+
+    if written != data:
+        fail(f"{destination} does not match {SOURCE_NAME} after copying")
+
+
+def main():
+    source = picture_path()
+    data = check_picture(source)
+    destination = os.path.join(output_directory(), DEST_NAME)
+    deliver(data, destination)
+    print(f"Wrote {destination} ({len(data)} bytes)")
 
 
 if __name__ == "__main__":
